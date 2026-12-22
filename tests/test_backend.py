@@ -184,6 +184,18 @@ async def test_create_research_draft_is_atomic_and_retry_safe(tmp_path):
         await engine.dispose()
 
 
+async def test_saved_filament_gets_its_id_from_the_database(installed, db_session):
+    maker = Manufacturer(name="Id Brand")
+    # An id far above the others: get_next_available_id() would hand out the lowest free one instead.
+    db_session.add(Filament(id=50, manufacturer=maker, designation="Host PLA", material_type="PLA", diameter_mm=1.75))
+    await db_session.commit()
+    saved = await installed.post(f"{BASE}/saved-filaments/id-draft", json={
+        "manufacturer_id": maker.id, "designation": "New PLA", "material_type": "PLA", "diameter_mm": 1.75,
+    })
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["id"] == 51
+
+
 async def test_create_research_draft_rechecks_final_package_for_duplicates(installed, db_session):
     maker = Manufacturer(name="Package Review")
     existing = Filament(
@@ -1613,12 +1625,9 @@ async def test_stock_host_batch_claim_and_apply(
     await db_session.rollback()
     if previous_token is not None:
         assert (await installed.delete(f"/api/v1/filaments/{identity['id']}")).status_code == 204
-        replacement = await installed.post("/api/v1/filaments", json={
-            **{key: value for key, value in identity.items() if key != "id"},
-            "diameter_mm": 2.85,
-        })
-        assert replacement.status_code == 201, replacement.text
-        assert replacement.json()["id"] == identity["id"]
+        # Give the deleted filament's id to a different filament. FilaMan's API does not always reuse it.
+        db_session.add(Filament(**identity, diameter_mm=2.85))
+        await db_session.commit()
         stale = await installed.post(
             f"{BASE}/batches",
             json={"mode": "fill", "filament_ids": [identity["id"]],

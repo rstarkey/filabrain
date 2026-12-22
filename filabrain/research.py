@@ -7,13 +7,13 @@ import httpx
 from app.api.deps import DBSession, PrincipalDep, ensure_any_permission
 from app.api.v1.schemas_filament import FilamentCreate
 from app.core.cache import response_cache
-from app.core.db_utils import get_next_available_id
+from app.core import db_utils
 from app.core.event_bus import event_bus
 from app.models import Filament, FilamentColor, InstalledPlugin, Manufacturer
 from fastapi import APIRouter, HTTPException, Path, Query, Request
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field, StrictBool, StringConstraints, ValidationError
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
@@ -566,10 +566,22 @@ async def save_research_filament(draft_id: DraftId, data: FilamentCreate, db: DB
             values[field] = default
 
     try:
-        filament_id = await get_next_available_id(db, Filament)
-        db.add(Filament(id=filament_id, **values))
+        # FilaMan 1.1.3 to at least 3.17.0 has get_next_available_id() and inserts ids it picked in
+        # Python, which leaves the PostgreSQL sequence behind. Move it up so the database can assign
+        # the id. SQLite and MySQL are not affected: their next id always follows the highest id in
+        # the table, also after an explicit insert. PostgreSQL counts in a separate sequence.
+        # Remove this block once FilaBrain no longer supports a FilaMan with that function.
+        if hasattr(db_utils, "get_next_available_id") and db.get_bind().dialect.name == "postgresql":
+            await db.execute(text(
+                "SELECT setval('filaments_id_seq', max(id)) FROM filaments "
+                "HAVING max(id) >= (SELECT last_value + is_called::int FROM filaments_id_seq)"
+            ))
+        # End of the block to remove.
+        filament = Filament(**values)
+        db.add(filament)
         # Persist the filament and its receipt together so retries can recover a committed save.
         await db.flush()
+        filament_id = filament.id
         for color in data.colors or []:
             db.add(FilamentColor(filament_id=filament_id, **color.model_dump()))
         db.add(FilamentResearchSave(owner_id=owner, draft_id=draft_id, filament_id=filament_id))
